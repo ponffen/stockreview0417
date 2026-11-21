@@ -73,6 +73,8 @@
   /* 顶栏高度：与 .app-top-bar（8+40+8）一致，供个股表头 sticky 偏移 */
   --app-top-bar-height: 56px;
   --stock-table-head-sticky-top: var(--app-top-bar-height);
+  /* 底栏 + 内容与固定底栏的间距（与 .app-shell-inner padding-bottom 一致） */
+  --app-bottom-chrome: calc(62px + env(safe-area-inset-bottom, 0px) + 8px);
 }
 
 * {
@@ -259,7 +261,8 @@ body {
   flex: 1 1 auto;
   width: 100%;
   min-height: 0;
-  padding-bottom: calc(62px + env(safe-area-inset-bottom, 0px) + 8px);
+  padding-bottom: var(--app-bottom-chrome);
+  overflow-x: hidden;
 }
 
 .app-drawer-backdrop {
@@ -3347,7 +3350,11 @@ body.subscription-expired-mode {
 #route-trade-stock-columns.active {
   display: flex;
   flex-direction: column;
-  min-height: 100dvh;
+  height: calc(100dvh - var(--app-top-bar-height) - var(--app-bottom-chrome));
+  max-height: calc(100dvh - var(--app-top-bar-height) - var(--app-bottom-chrome));
+  min-height: 0;
+  overflow: hidden;
+  box-sizing: border-box;
 }
 
 .stock-col-prefs-panel {
@@ -3370,9 +3377,11 @@ body.subscription-expired-mode {
 .stock-col-prefs-scroll {
   flex: 1 1 auto;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
-  overscroll-behavior: contain;
+  overscroll-behavior-y: contain;
+  scrollbar-gutter: stable;
   -webkit-user-select: none;
   user-select: none;
   -webkit-touch-callout: none;

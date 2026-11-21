@@ -750,9 +750,6 @@ const STOCK_LIST_COLUMN_REGISTRY = [
 ];
 const STOCK_LIST_ACTION_COL_INDEX =
   STOCK_LIST_COLUMN_REGISTRY.find((item) => item.id === "action")?.colIndex ?? 20;
-const VALUATION_COLUMN_IDS = ["lowEstimateChange", "highEstimateChange", "valuationPercentile"];
-const POSITION_BAND_COLUMN_IDS = ["positionMinChange", "positionMaxChange", "positionPercentile"];
-const STOCK_LIST_EXTENDED_METRIC_IDS = [...VALUATION_COLUMN_IDS, ...POSITION_BAND_COLUMN_IDS];
 const STOCK_LIST_COLUMN_BY_ID = Object.fromEntries(STOCK_LIST_COLUMN_REGISTRY.map((item) => [item.id, item]));
 const STOCK_LIST_COLUMN_BY_SORT_KEY = Object.fromEntries(
   STOCK_LIST_COLUMN_REGISTRY.filter((item) => item.sortKey).map((item) => [item.sortKey, item]),
@@ -8121,23 +8118,8 @@ function normalizeStockListColumns(raw) {
   }
   return {
     version: Number(raw?.version) || 1,
-    columns: enforceStockListExtendedMetricColumnOrder(merged),
+    columns: merged,
   };
-}
-
-/** 低估/高估/估值分位 → 最低/最高/仓位分位（固定相对顺序，与 colIndex 一致）。 */
-function enforceStockListExtendedMetricColumnOrder(columns) {
-  const list = Array.isArray(columns) ? columns : [];
-  const extendedSet = new Set(STOCK_LIST_EXTENDED_METRIC_IDS);
-  const byId = Object.fromEntries(list.filter((item) => extendedSet.has(item.id)).map((item) => [item.id, item]));
-  if (!STOCK_LIST_EXTENDED_METRIC_IDS.some((id) => byId[id])) {
-    return list;
-  }
-  const rest = list.filter((item) => !extendedSet.has(item.id));
-  const anchorIdx = rest.findIndex((item) => item.id === "totalRate");
-  const insertAt = anchorIdx >= 0 ? anchorIdx + 1 : rest.length;
-  const ordered = STOCK_LIST_EXTENDED_METRIC_IDS.filter((id) => byId[id]).map((id) => byId[id]);
-  return [...rest.slice(0, insertAt), ...ordered, ...rest.slice(insertAt)];
 }
 
 function ensureStockListColumnsState() {
@@ -8337,7 +8319,7 @@ function moveStockListColumnRelative(dragId, targetId, after = false) {
   if (!dragKey || !targetKey || dragKey === targetKey) {
     return;
   }
-  const cfg = normalizeStockListColumns(state.stockListColumns);
+  const cfg = ensureStockListColumnsState();
   const from = cfg.columns.findIndex((item) => item.id === dragKey);
   const to = cfg.columns.findIndex((item) => item.id === targetKey);
   if (from < 0 || to < 0) {
