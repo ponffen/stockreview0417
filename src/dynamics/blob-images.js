@@ -1,8 +1,22 @@
 /**
- * Vercel Blob helpers for dynamics images.
+ * Dynamics image helpers, backed by Aliyun OSS (private bucket).
+ *
+ * Exported signatures are kept stable so the callers in db.js /
+ * community-posts-db.js / dynamics-feed.js / dynamics-card-build.js /
+ * dynamics-api.js need no changes.
+ *
+ * Storage model
+ * -------------
+ * - Object key: `dynamics/{userId}/{uuid}.{ext}`
+ * - DB stores a normalized private OSS URL (`https://{bucket}.{endpoint}/{key}`);
+ *   private objects are never read directly by the browser, the client always
+ *   goes through the proxy endpoint `/api/dynamics/images/view?path={key}`.
+ * - Legacy Vercel Blob URLs (blob.vercel-storage.com) are still recognised so
+ *   pre-migration rows resolve to their object keys; after the old objects are
+ *   migrated into OSS the stored URLs are rewritten to OSS keys.
  */
 
-const { put, del, get } = require("@vercel/blob");
+const OSS = require("ali-oss");
 const { randomUUID } = require("crypto");
 
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -12,35 +26,53 @@ const EXT_BY_MIME = {
   "image/png": "png",
   "image/webp": "webp",
 };
+const KEY_PREFIX = "dynamics/";
 
-function getBlobToken() {
-  return String(process.env.BLOB_READ_WRITE_TOKEN || "").trim();
+function env(key) {
+  return String(process.env[key] || "").trim();
 }
 
-function getBlobStoreAccess() {
-  const raw = String(process.env.BLOB_STORE_ACCESS || "private").trim().toLowerCase();
-  return raw === "public" ? "public" : "private";
+function getOssConfig() {
+  return {
+    accessKeyId: env("OSS_ACCESS_KEY_ID"),
+    accessKeySecret: env("OSS_ACCESS_KEY_SECRET"),
+    bucket: env("OSS_BUCKET"),
+    endpoint: env("OSS_ENDPOINT") || "oss-cn-hangzhou-internal.aliyuncs.com",
+    region: env("OSS_REGION") || "cn-hangzhou",
+  };
 }
 
-function isPrivateBlobStore() {
-  return getBlobStoreAccess() === "private";
+function isOssConfigured() {
+  const c = getOssConfig();
+  return Boolean(c.accessKeyId && c.accessKeySecret && c.bucket);
 }
 
-function getStoreIdFromToken() {
-  const token = getBlobToken();
-  if (!token) {
-    return "";
-  }
-  const parts = token.split("_");
-  return parts[3] || "";
-}
-
-function assertBlobConfigured() {
-  if (!getBlobToken()) {
-    const err = new Error("BLOB_READ_WRITE_TOKEN is not configured");
+function assertOssConfigured() {
+  if (!isOssConfigured()) {
+    const err = new Error("OSS 图片服务未配置");
     err.code = "BLOB_NOT_CONFIGURED";
     throw err;
   }
+}
+
+let _client = null;
+function getOssClient() {
+  if (!isOssConfigured()) {
+    assertOssConfigured();
+  }
+  if (_client) {
+    return _client;
+  }
+  const c = getOssConfig();
+  _client = new OSS({
+    region: c.region,
+    accessKeyId: c.accessKeyId,
+    accessKeySecret: c.accessKeySecret,
+    bucket: c.bucket,
+    endpoint: c.endpoint,
+    secure: true,
+  });
+  return _client;
 }
 
 function parseImageUrlsField(raw) {
@@ -66,27 +98,24 @@ function serializeImageUrls(urls) {
   return JSON.stringify(list);
 }
 
-function isBlobUrl(url) {
-  const u = String(url || "").trim();
-  return u.includes("blob.vercel-storage.com");
+function isOldBlobUrl(url) {
+  return String(url || "").includes("blob.vercel-storage.com");
 }
 
-function pathnameToBlobUrl(pathname) {
-  const path = String(pathname || "").trim().replace(/^\/+/, "");
-  if (!path) {
-    return "";
-  }
-  const storeId = getStoreIdFromToken();
-  if (!storeId) {
-    return "";
-  }
-  return `https://${storeId}.${getBlobStoreAccess()}.blob.vercel-storage.com/${path}`;
+function isOssUrl(url) {
+  const u = String(url || "");
+  return /oss-cn-|\.aliyuncs\.com\//.test(u) && u.includes("aliyuncs.com");
+}
+
+/** Kept for backwards compatibility: true for any managed-store object URL. */
+function isBlobUrl(url) {
+  return isOldBlobUrl(url) || isOssUrl(url);
 }
 
 function extractPathnameFromBlobUrl(url) {
   try {
     const u = new URL(String(url || "").trim());
-    return u.pathname.replace(/^\/+/, "");
+    return decodeURIComponent(u.pathname.replace(/^\/+/, ""));
   } catch {
     return "";
   }
@@ -118,23 +147,44 @@ function parseClientImageViewUrl(url) {
   return null;
 }
 
+/** Resolve the object key (`dynamics/...`) from any stored/client/legacy form. */
+function extractKeyFromStored(url) {
+  const u = String(url || "").trim();
+  if (!u) {
+    return "";
+  }
+  const view = parseClientImageViewUrl(u);
+  if (view) {
+    if (view.pathname) {
+      return view.pathname.replace(/^\/+/, "");
+    }
+    if (view.blobUrl) {
+      return extractPathnameFromBlobUrl(view.blobUrl);
+    }
+  }
+  if (isOssUrl(u) || isOldBlobUrl(u)) {
+    return extractPathnameFromBlobUrl(u);
+  }
+  if (u.startsWith(KEY_PREFIX)) {
+    return u.replace(/^\/+/, "");
+  }
+  return "";
+}
+
+function ossPrivateUrl(key) {
+  const c = getOssConfig();
+  const ep = c.endpoint.replace(/^https?:\/\//, "").replace(/\/+$/, "");
+  return `https://${c.bucket}.${ep}/${key}`;
+}
+
 function normalizeStoredImageUrl(url) {
   const u = String(url || "").trim();
   if (!u) {
     return "";
   }
-  if (isBlobUrl(u)) {
-    return u;
-  }
-  const view = parseClientImageViewUrl(u);
-  if (!view) {
-    return u;
-  }
-  if (view.blobUrl && isBlobUrl(view.blobUrl)) {
-    return view.blobUrl;
-  }
-  if (view.pathname) {
-    return pathnameToBlobUrl(view.pathname);
+  const key = extractKeyFromStored(u);
+  if (key && key.startsWith(KEY_PREFIX)) {
+    return ossPrivateUrl(key);
   }
   return u;
 }
@@ -148,14 +198,11 @@ function toClientImageUrl(storedUrl) {
   if (!url) {
     return "";
   }
-  if (!isPrivateBlobStore() || !isBlobUrl(url)) {
+  const key = extractKeyFromStored(url);
+  if (!key || !key.startsWith(KEY_PREFIX)) {
     return url;
   }
-  const pathname = extractPathnameFromBlobUrl(url);
-  if (!pathname) {
-    return url;
-  }
-  return `/api/dynamics/images/view?path=${encodeURIComponent(pathname)}`;
+  return `/api/dynamics/images/view?path=${encodeURIComponent(key)}`;
 }
 
 function toClientImageUrls(urls) {
@@ -163,7 +210,7 @@ function toClientImageUrls(urls) {
 }
 
 async function uploadDynamicsImage(userId, buffer, contentType) {
-  assertBlobConfigured();
+  assertOssConfigured();
   const mime = String(contentType || "").split(";")[0].trim().toLowerCase();
   if (!ALLOWED_MIME.has(mime)) {
     throw new Error("仅支持 jpg / png / webp 图片");
@@ -174,45 +221,13 @@ async function uploadDynamicsImage(userId, buffer, contentType) {
   }
   const uid = String(userId || "").trim() || "anon";
   const ext = EXT_BY_MIME[mime] || "jpg";
-  const pathname = `dynamics/${uid}/${randomUUID()}.${ext}`;
-  const access = getBlobStoreAccess();
-  const blob = await put(pathname, buf, {
-    access,
-    token: getBlobToken(),
-    contentType: mime,
-    addRandomSuffix: false,
-  });
+  const key = `${KEY_PREFIX}${uid}/${randomUUID()}.${ext}`;
+  await getOssClient().put(key, buf, { mime });
+  const storageUrl = ossPrivateUrl(key);
   return {
-    url: toClientImageUrl(blob.url),
-    storageUrl: blob.url,
+    url: toClientImageUrl(storageUrl),
+    storageUrl,
   };
-}
-
-async function readBlobStreamToBuffer(stream) {
-  if (!stream) {
-    return null;
-  }
-  if (typeof stream.getReader === "function") {
-    const reader = stream.getReader();
-    const chunks = [];
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        break;
-      }
-      if (value) {
-        chunks.push(Buffer.from(value));
-      }
-    }
-    return Buffer.concat(chunks);
-  }
-  const { Readable } = require("stream");
-  const nodeStream = Readable.fromWeb(stream);
-  const chunks = [];
-  for await (const chunk of nodeStream) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  }
-  return Buffer.concat(chunks);
 }
 
 function isExpressResponse(res) {
@@ -220,7 +235,7 @@ function isExpressResponse(res) {
 }
 
 async function streamDynamicsImage(req, res) {
-  assertBlobConfigured();
+  assertOssConfigured();
   const query = req.query || {};
   const pathParam = query.path != null ? String(query.path).trim().replace(/^\/+/, "") : "";
   const encoded = query.u != null ? String(query.u).trim() : "";
@@ -233,12 +248,9 @@ async function streamDynamicsImage(req, res) {
     res.setHeader("Content-Type", "application/json; charset=utf-8");
     res.end(JSON.stringify(payload));
   };
+
   let getArg = "";
   if (pathParam) {
-    if (!pathParam.startsWith("dynamics/")) {
-      sendJson(403, { ok: false, error: "forbidden" });
-      return;
-    }
     getArg = pathParam;
   } else if (encoded) {
     try {
@@ -247,40 +259,44 @@ async function streamDynamicsImage(req, res) {
       getArg = "";
     }
   }
-  if (!getArg) {
+  const key = extractKeyFromStored(getArg);
+  if (!key) {
     sendJson(400, { ok: false, error: "invalid image path" });
     return;
   }
-  let result;
-  try {
-    result = await get(getArg, {
-      access: getBlobStoreAccess(),
-      token: getBlobToken(),
-    });
-  } catch (error) {
-    sendJson(500, { ok: false, error: error?.message || "image fetch failed" });
+  if (!key.startsWith(KEY_PREFIX)) {
+    sendJson(403, { ok: false, error: "forbidden" });
     return;
   }
-  if (!result || !result.stream) {
+
+  let object;
+  try {
+    object = await getOssClient().get(key);
+  } catch (error) {
+    const status = error && error.status === 404 ? 404 : 500;
+    sendJson(status, { ok: false, error: error?.message || "image fetch failed" });
+    return;
+  }
+
+  let body = object && object.content;
+  if (!body) {
     sendJson(404, { ok: false, error: "not found" });
     return;
   }
-  const contentType = result.blob?.contentType || "application/octet-stream";
-  let body;
-  try {
-    body = await readBlobStreamToBuffer(result.stream);
-  } catch (error) {
-    sendJson(500, { ok: false, error: error?.message || "image stream failed" });
-    return;
-  }
-  if (!body || !body.length) {
+  body = Buffer.isBuffer(body) ? body : Buffer.from(body);
+  if (!body.length) {
     sendJson(404, { ok: false, error: "not found" });
     return;
   }
+
+  const headers = (object && object.res && object.res.headers) || {};
+  const contentType = headers["content-type"] || "application/octet-stream";
+  const etag = headers["etag"];
+
   if (isExpressResponse(res)) {
     res.set("Cache-Control", "public, max-age=31536000, immutable");
-    if (result.blob?.etag) {
-      res.set("ETag", result.blob.etag);
+    if (etag) {
+      res.set("ETag", etag);
     }
     res.type(contentType).send(body);
     return;
@@ -288,27 +304,27 @@ async function streamDynamicsImage(req, res) {
   res.statusCode = 200;
   res.setHeader("Content-Type", contentType);
   res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-  if (result.blob?.etag) {
-    res.setHeader("ETag", result.blob.etag);
+  if (etag) {
+    res.setHeader("ETag", etag);
   }
   res.end(body);
 }
 
 async function deleteBlobUrls(urls) {
-  const token = getBlobToken();
-  if (!token) {
+  if (!isOssConfigured()) {
     return;
   }
   const list = normalizeStoredImageUrls(urls);
   await Promise.all(
     list.map(async (url) => {
-      if (!isBlobUrl(url)) {
+      const key = extractKeyFromStored(url);
+      if (!key || !key.startsWith(KEY_PREFIX)) {
         return;
       }
       try {
-        await del(url, { token });
+        await getOssClient().delete(key);
       } catch {
-        // ignore missing blobs
+        // ignore missing objects
       }
     }),
   );
@@ -333,6 +349,6 @@ module.exports = {
   streamDynamicsImage,
   deleteBlobUrls,
   diffRemovedImageUrls,
-  isBlobConfigured: () => Boolean(getBlobToken()),
-  getBlobStoreAccess,
+  isBlobConfigured: () => isOssConfigured(),
+  getBlobStoreAccess: () => "private",
 };
