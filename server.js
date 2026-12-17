@@ -770,6 +770,7 @@ const {
   removeCommunityFollow,
   isCommunityFollowing,
   pingDatabase,
+  ensureAppDerivedTables,
 } = require("./src/db");
 const { isSubscriptionExpired } = require("./src/user-subscription");
 const { runDailyFreeze, resolveFrozenDate, freezeUserToDate } = require("./src/eod-freeze-service");
